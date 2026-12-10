@@ -2,16 +2,22 @@ package aspera
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"log"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/IBM/ibm-cos-sdk-go/aws/request"
 	"github.com/IBM/ibm-cos-sdk-go/service/s3"
@@ -42,32 +48,161 @@ type agent struct {
 	apikey string
 }
 
+// New creates an agent. The connection to transferd is made in StartServer,
+// because it needs the daemon's authentication token.
 func New(c *s3.S3, apikey string) (a *agent, err error) {
-	cc, err := defaultConnection()
-	if err != nil {
-		return
-	}
-	client := sdk.NewTransferServiceClient(cc)
-
-	a = &agent{client, c, apikey}
+	a = &agent{svc: c, apikey: apikey}
 	return
 }
 
-// StartServer start transferd if it's not running
+// StartServer makes sure an authenticated transferd is running and connected.
 func (a *agent) StartServer(ctx context.Context) error {
 	if a.IsTransferdRunning() {
 		return nil
 	}
-	transferd := TransferdBinPath()
-	err := exec.CommandContext(ctx, transferd).Start()
+
+	// Reuse the daemon started by a previous CLI invocation, if any.
+	tokenFile := daemonTokenPath()
+	daemonExists := true
+	if stored, err := os.ReadFile(tokenFile); err == nil {
+		if token := strings.TrimSpace(string(stored)); token != "" {
+			client, err := connect(ctx, token)
+			if err == nil {
+				a.TransferServiceClient = client
+				return nil
+			}
+			// Nothing listening. A TLS failure (old daemon without TLS, or
+			// expired/rotated certificate) also fails the call, so probe the
+			// port instead of trusting the error code.
+			addr, port := daemonAddressAndPort()
+			daemonExists = portInUse(addr, port)
+		}
+		os.Remove(tokenFile)
+	}
+
+	// A daemon we can't authenticate to (started without a token by an older
+	// CLI, or whose token was lost) must be replaced by one we control.
+	if daemonExists {
+		killExistingDaemon()
+	}
+	return a.launchDaemon(ctx, tokenFile)
+}
+
+// connect dials transferd with token and verifies it accepts the token.
+func connect(ctx context.Context, token string) (sdk.TransferServiceClient, error) {
+	cc, err := defaultConnection(token)
 	if err != nil {
+		return nil, err
+	}
+	client := sdk.NewTransferServiceClient(cc)
+	if _, err = client.GetInfo(ctx, &sdk.InstanceInfoRequest{}); err != nil {
+		cc.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
+// killExistingDaemon stops any transferd of the current user.
+func killExistingDaemon() {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("taskkill", "/IM", "asperatransferd.exe", "/F")
+	} else {
+		cmd = exec.Command("pkill", "-x", "-u", strconv.Itoa(os.Getuid()), "asperatransferd")
+	}
+	if cmd.Run() == nil {
+		// let the old daemon release the port
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// launchDaemon starts transferd with a new random token, waits until it
+// accepts that token, and saves the token for later invocations.
+func (a *agent) launchDaemon(ctx context.Context, tokenFile string) error {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return fmt.Errorf("failed to generate daemon token: %v", err)
+	}
+	token := hex.EncodeToString(raw)
+
+	certPath, keyPath, err := ensureTLSMaterial(tlsDir(), tlsCertValidity, tlsRenewBefore)
+	if err != nil {
+		return err
+	}
+	cfgPath, err := writeDaemonConfig(token, certPath, keyPath)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(cfgPath)
+
+	transferd := TransferdBinPath()
+	if err := exec.CommandContext(ctx, transferd, "--config", cfgPath).Start(); err != nil {
 		return fmt.Errorf("failed to start asperatransferd(%s): %v", transferd, err)
 	}
+
+	// Only a daemon started with our token accepts it, so this also proves we
+	// are not talking to something else that already owns the port.
+	addr, port := daemonAddressAndPort()
+	var client sdk.TransferServiceClient
+	for i := 0; i < 30; i++ {
+		time.Sleep(300 * time.Millisecond)
+		if client, err = connect(ctx, token); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		if portInUse(addr, port) {
+			return fmt.Errorf("asperatransferd did not become ready: port %d on %s is already in use by another user or service (%v)", port, addr, err)
+		}
+		return fmt.Errorf("asperatransferd did not become ready on %s:%d: %v", addr, port, err)
+	}
+
+	if err := os.WriteFile(tokenFile, []byte(token), 0600); err != nil {
+		log.Printf("could not save asperatransferd token: %v", err)
+	}
+	a.TransferServiceClient = client
 	return nil
+}
+
+// writeDaemonConfig writes a temp config made of the daemon's default
+// config plus the authentication and TLS blocks, and returns its path.
+func writeDaemonConfig(token, certPath, keyPath string) (string, error) {
+	addr, port := daemonAddressAndPort()
+	cfg := map[string]interface{}{"address": addr, "port": port}
+	if existing, err := os.ReadFile(daemonConfigPath()); err == nil {
+		_ = json.Unmarshal(existing, &cfg)
+	}
+	cfg["address"] = addr
+	cfg["port"] = port
+	cfg["authentication"] = map[string]interface{}{"enabled": true, "api_key": token}
+	cfg["tls"] = map[string]interface{}{
+		"enabled":         true,
+		"certificate":     filepath.ToSlash(certPath),
+		"key":             filepath.ToSlash(keyPath),
+		"min_tls_version": "TLSv13",
+	}
+
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to build asperatransferd config: %v", err)
+	}
+	f, err := os.CreateTemp("", "asperatransferd-*.json")
+	if err != nil {
+		return "", fmt.Errorf("failed to create asperatransferd config: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		os.Remove(f.Name())
+		return "", fmt.Errorf("failed to write asperatransferd config: %v", err)
+	}
+	return f.Name(), nil
 }
 
 // IsTransferdRunning test if transferd service is running
 func (a *agent) IsTransferdRunning() bool {
+	if a.TransferServiceClient == nil {
+		return false
+	}
 	if _, err := a.GetInfo(context.Background(), &sdk.InstanceInfoRequest{}); err != nil {
 		return false
 	}

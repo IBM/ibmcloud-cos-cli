@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.11.3
+
+### Content
+
+#### Defect Fixes
+
+* Internal fixes and improvements
+* Update to use Go SDK 1.15.2
+
 ## 1.11.2
 
 ### Content

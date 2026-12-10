@@ -109,6 +109,10 @@ Next, copy and paste the `resource_instance_id` from the credentials file into t
 
 For information on other commands, go to CLI documentation [page](https://cloud.ibm.com/docs/cli?topic=cli-ic-cos-cli).
 
+### Aspera transfers
+
+The plug-in starts the Aspera transfer daemon automatically. To start it manually, see the [Aspera guide](aspera/README.md).
+
 ## Build the plug-in from source
 
 Building the IBM Cloud CLI COS plug-in requires the following utilities:
